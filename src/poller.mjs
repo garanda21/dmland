@@ -25,27 +25,27 @@ const defaults = {
   pause: jitter,
 };
 
-const MAX_PAGES = Number(process.env.MAX_PAGES || 10); // 10 pages x 50 = up to 500 comments per reel per minute
+// Pages read per reel per cycle. Reading is a sweep: each cycle continues from the page where the
+// previous one stopped (newest -> older) and starts again from the top once it reaches the end or
+// the cutoff. Re-reading the newest 500 comments every minute exhausted Meta's app request limit (#4)
+// and left the oldest comments of a busy reel unread for as long as new ones kept arriving.
+const PAGES_PER_CYCLE = Number(process.env.PAGES_PER_CYCLE || process.env.MAX_PAGES || 3);
+const cursors = new Map(); // "channel:media" -> cursor of the next page of the sweep (absent = top)
 
-// Fetches a reel's comments page by page and stops as soon as a whole page
-// is older than `cutoff` (what no automation will handle).
-async function fetchComments(d, ch, mediaId, cutoff) {
+// Reads up to PAGES_PER_CYCLE pages from `start`. `next` is where the sweep continues (null = back to the top).
+async function fetchPages(d, ch, mediaId, cutoff, start) {
   const out = [];
-  let after = null, truncated = false;
-  for (let page = 0; page < MAX_PAGES; page++) {
+  let after = start;
+  for (let page = 0; page < PAGES_PER_CYCLE; page++) {
     const res = await d.listComments(ch.host, ch.token, mediaId, 50, after, ch.type);
     const data = res.data || [];
     out.push(...data);
     after = res.paging?.next ? res.paging?.cursors?.after : null;
-    if (!data.length || !after) return { comments: out, truncated: false };
-    const newest = Math.max(...data.map((c) => parseMetaTime(c.timestamp)));
-    if (newest < cutoff) return { comments: out, truncated: false }; // the rest is older: no need to continue
-    truncated = page === MAX_PAGES - 1;
+    if (!data.length || !after) return { comments: out, next: null };
+    if (Math.max(...data.map((c) => parseMetaTime(c.timestamp))) < cutoff) return { comments: out, next: null }; // the rest is older
   }
-  return { comments: out, truncated };
+  return { comments: out, next: after };
 }
-
-let lastTruncWarn = 0;
 
 // Processes one account. The caps (per cycle and per hour) are PER ACCOUNT, like Meta's limits.
 async function pollChannel(d, ch, now) {
@@ -64,17 +64,19 @@ async function pollChannel(d, ch, now) {
     // Since when a comment matters: the more recent of "7 days ago" and the oldest activation of this reel's automations
     const sinces = autos.filter((a) => !a.media_id || a.media_id === mediaId).map((a) => parseDbTime(a.since)).filter((t) => !Number.isNaN(t));
     const cutoff = Math.max(now - SEVEN_DAYS, sinces.length ? Math.min(...sinces) : 0);
-    const { comments: raw, truncated } = await fetchComments(d, ch, mediaId, cutoff);
-    if (truncated && Date.now() - lastTruncWarn > 3600e3) {
-      lastTruncWarn = Date.now();
-      logEvent('warn', `Reel ${mediaId} has more than ${MAX_PAGES * 50} new pending comments; they are handled in batches`);
-    }
+    const key = ch.id + ':' + mediaId;
+    const start = cursors.get(key) ?? null;
+    let page;
+    try { page = await fetchPages(d, ch, mediaId, cutoff, start); }
+    catch (e) { if (start === null) throw e; cursors.delete(key); page = await fetchPages(d, ch, mediaId, cutoff, null); } // expired cursor
+    const raw = page.comments;
     const comments = raw
       .filter((c) => now - parseMetaTime(c.timestamp) <= SEVEN_DAYS)
       .sort((a, b) => parseMetaTime(a.timestamp) - parseMetaTime(b.timestamp)); // oldest first
-    debugLog('poll', `@${ch.username} media ${mediaId}: ${raw.length} new comments read, ${comments.length} inside the 7-day window`);
+    debugLog('poll', `@${ch.username} media ${mediaId}: ${raw.length} comments read (${start ? 'continuing sweep' : 'from the top'}), ${comments.length} inside the 7-day window`);
+    let finished = true; // every comment read in this cycle got its turn
     for (const c of comments) {
-      if (launchedTotal >= MAX_PER_CYCLE || sendingPaused()) break;
+      if (launchedTotal >= MAX_PER_CYCLE || sendingPaused() || !hasReplyBudget(ch.ig_user_id)) { finished = false; break; }
       const launched = handleComment(
         ch,
         { id: c.id, text: c.text, timestamp: c.timestamp, username: c.username,
@@ -87,6 +89,8 @@ async function pollChannel(d, ch, now) {
       status.totalSent += launched.length;
       await d.pause();
     }
+    // Move the sweep forward only when this batch is done; otherwise read the same pages next cycle.
+    if (finished) { if (page.next) cursors.set(key, page.next); else cursors.delete(key); }
   }
   debugLog('poll', `@${ch.username}: cycle done, ${mediaIds.size} posts checked, ${launchedTotal} replies launched`);
   return launchedTotal;

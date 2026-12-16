@@ -81,6 +81,21 @@ const paged = { listComments: async (h, t, media, limit, after) => { asked.push(
 assert.equal(await pollOnce(paged), 4, 'handles the 4 new ones from the first 2 pages');
 assert.deepEqual(asked, [null, 'C1', 'C2'], 'asks for 3 pages and stops: the third is already older than the activation');
 
+// 6b) Sweep: a busy reel is read a few pages per cycle, continuing where the previous cycle stopped
+const sweep = [
+  { data: [mk('s1', 'montage', 30e3, 'b1')], paging: { next: 'x', cursors: { after: 'S1' } } },
+  { data: [mk('s2', 'montage', 31e3, 'b2')], paging: { next: 'x', cursors: { after: 'S2' } } },
+  { data: [mk('s3', 'montage', 32e3, 'b3')], paging: { next: 'x', cursors: { after: 'S3' } } },
+  { data: [mk('s4', 'montage', 33e3, 'b4')], paging: {} },
+];
+const byCursor = { null: 0, S1: 1, S2: 2, S3: 3 };
+const swAsked = [];
+const swept = { listComments: async (h, t, m, l, after) => { swAsked.push(after); return sweep[byCursor[after]]; }, makeSender: sender, pause: async () => {} };
+assert.equal(await pollOnce(swept), 3, 'first cycle: the first 3 pages');
+assert.equal(await pollOnce(swept), 1, 'second cycle: continues with the 4th page instead of re-reading the top');
+await pollOnce(swept);
+assert.deepEqual(swAsked, [null, 'S1', 'S2', 'S3', null, 'S1', 'S2'], 'after the last page the sweep starts again from the top');
+
 // Shared guard for direct webhook-style delivery and polling.
 run(`INSERT INTO automations(channel_id,name,media_id,keywords,dm_text,delay_seconds,since)
      VALUES (1,'Overlapping','MP','["montage"]','x',0, datetime('now','-1 hour'))`);
@@ -113,3 +128,19 @@ assert.equal(deliver('over-cap', 'other').length, 0);
 assert.equal(await pollOnce(deps([mk('over-cap-poll', 'montage', 60e3, 'other')])), 0);
 
 console.log('OK: poller tests passed');
+
+// Restart recovery: a run left pending before the DM is freed; one whose DM went out is closed.
+{
+  const { recoverPendingRuns } = await import('../src/engine.mjs');
+  const { run: r, get: g } = await import('../src/db.mjs');
+  const ch = g('SELECT * FROM channels LIMIT 1');
+  const a = g('SELECT id FROM automations WHERE channel_id=? LIMIT 1', ch.id);
+  r(`INSERT INTO runs(automation_id, comment_id, status) VALUES (?, 'rec1', 'pending')`, a.id);
+  r(`INSERT INTO reply_claims(account_id, comment_id, media_id, author) VALUES (?, 'rec1', 'm-rec', 'id:rec')`, ch.ig_user_id);
+  r(`INSERT INTO runs(automation_id, comment_id, status, dm_status) VALUES (?, 'rec2', 'pending', 'ok')`, a.id);
+  assert.equal(recoverPendingRuns(), 1);
+  assert.equal(g(`SELECT 1 FROM runs WHERE comment_id='rec1'`), undefined);
+  assert.equal(g(`SELECT 1 FROM reply_claims WHERE comment_id='rec1'`), undefined);
+  assert.equal(g(`SELECT status FROM runs WHERE comment_id='rec2'`).status, 'done');
+  console.log('OK: restart recovery');
+}
