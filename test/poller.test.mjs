@@ -81,6 +81,21 @@ const paged = { listComments: async (h, t, media, limit, after) => { asked.push(
 assert.equal(await pollOnce(paged), 4, 'handles the 4 new ones from the first 2 pages');
 assert.deepEqual(asked, [null, 'C1', 'C2'], 'asks for 3 pages and stops: the third is already older than the activation');
 
+// 6b) Sweep: a busy reel is read a few pages per cycle, continuing where the previous cycle stopped
+const sweep = [
+  { data: [mk('s1', 'montage', 30e3, 'b1')], paging: { next: 'x', cursors: { after: 'S1' } } },
+  { data: [mk('s2', 'montage', 31e3, 'b2')], paging: { next: 'x', cursors: { after: 'S2' } } },
+  { data: [mk('s3', 'montage', 32e3, 'b3')], paging: { next: 'x', cursors: { after: 'S3' } } },
+  { data: [mk('s4', 'montage', 33e3, 'b4')], paging: {} },
+];
+const byCursor = { null: 0, S1: 1, S2: 2, S3: 3 };
+const swAsked = [];
+const swept = { listComments: async (h, t, m, l, after) => { swAsked.push(after); return sweep[byCursor[after]]; }, makeSender: sender, pause: async () => {} };
+assert.equal(await pollOnce(swept), 3, 'first cycle: the first 3 pages');
+assert.equal(await pollOnce(swept), 1, 'second cycle: continues with the 4th page instead of re-reading the top');
+await pollOnce(swept);
+assert.deepEqual(swAsked, [null, 'S1', 'S2', 'S3', null, 'S1', 'S2'], 'after the last page the sweep starts again from the top');
+
 // Shared guard for direct webhook-style delivery and polling.
 run(`INSERT INTO automations(channel_id,name,media_id,keywords,dm_text,delay_seconds,since)
      VALUES (1,'Overlapping','MP','["montage"]','x',0, datetime('now','-1 hour'))`);
